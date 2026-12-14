@@ -39,6 +39,8 @@
 #include <Zivid/Version.h>
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <numeric>
 #include <sensor_msgs/distortion_models.hpp>
@@ -685,14 +687,14 @@ void ZividCamera::publishFrame(const Zivid::Frame & frame)
     publish_snr_img || publish_normals_xyz) {
     const auto color_space = colorSpace();
     const auto header = makeHeader();
-    auto point_cloud = frame.pointCloud();
-    ensureIdentityOrThrow(point_cloud.transformationMatrix());
+    ensureIdentityOrThrow(frame.pointCloud().transformationMatrix());
 
     // Transform point cloud from millimeters (Zivid SDK) to meter (ROS).
     const float scale = 0.001f;
     const auto transformation_matrix =
       Zivid::Matrix4x4{scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, 1};
-    point_cloud.transform(transformation_matrix);
+    // A copy: transform() would rescale the frame itself, and capture_and_save exports it after this.
+    const auto point_cloud = frame.pointCloud().transformed(transformation_matrix);
 
     if (publish_points_xyz) {
       publishPointCloudXYZ(header, point_cloud);
@@ -1021,6 +1023,41 @@ IntrinsicsSource ZividCamera::intrinsicsSource() const
     ParamNames::intrinsics_source, intrinsics_source, intrinsics_source_name_value_map_);
 }
 
+namespace
+{
+// An ordered PLY has one vertex per pixel but doesn't store the image size, so add it as obj_info lines.
+void addImageSizeToPly(const std::string & file_name, std::size_t width, std::size_t height)
+{
+  std::ifstream in(file_name, std::ios::binary);
+  std::string header;
+  std::string line;
+  bool ended = false;
+  while (std::getline(in, line)) {
+    header += line + "\n";
+    if (line == "end_header") {
+      ended = true;
+      break;
+    }
+    if (line.rfind("format ", 0) == 0) {
+      header += "obj_info width " + std::to_string(width) + "\nobj_info height " +
+                std::to_string(height) + "\n";
+    }
+  }
+  if (!ended) {
+    throw std::runtime_error("No end_header in the PLY header of `" + file_name + "`.");
+  }
+  const std::string sized = file_name + ".sized";
+  {
+    std::ofstream out(sized, std::ios::binary);
+    out << header << in.rdbuf();
+    if (!out) {
+      throw std::runtime_error("Failed to write `" + sized + "`.");
+    }
+  }
+  std::filesystem::rename(sized, file_name);
+}
+}  // namespace
+
 void ZividCamera::exportFrame(
   const Zivid::Frame & frame, const std::string & file_name, ColorSpace color_space)
 {
@@ -1049,6 +1086,8 @@ void ZividCamera::exportFrame(
     const auto spec = PointCloudExport::FileFormat::PLY(
       file_name, PointCloudExport::FileFormat::PLY::Layout::ordered, export_color_space);
     PointCloudExport::exportFrame(frame, spec);
+    const auto point_cloud = frame.pointCloud();
+    addImageSizeToPly(file_name, point_cloud.width(), point_cloud.height());
   } else if (extension == "pcd") {
     const auto spec = PointCloudExport::FileFormat::PCD(file_name, export_color_space);
     PointCloudExport::exportFrame(frame, spec);
